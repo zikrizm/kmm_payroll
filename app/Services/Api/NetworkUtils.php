@@ -118,6 +118,69 @@ class NetworkUtils
     }
 
     /**
+     * Kirim beberapa GET sekaligus (paralel) lewat Http::pool().
+     * Hasil tiap request berbentuk sama dengan emitter() ('response', 'data', 'status', 'msg').
+     * Kalau pool gagal atau salah satu request tidak menghasilkan response, request itu
+     * diulang lewat emitter() biasa, jadi perilakunya sama dengan pemanggilan berurutan.
+     *
+     * @param array $requests key => ['url' => string, 'data' => array]
+     * @param bool $withAuth
+     *
+     * @return array key => hasil emitter()
+     */
+    public function emitterConcurrentGet(array $requests, $withAuth = true)
+    {
+        if (empty($requests)) {
+            return [];
+        }
+
+        $headers = ['Content-Type' => 'application/json'];
+        if ($withAuth && Session::get('token_zkteco')) {
+            $headers['Authorization'] = 'JWT ' . Session::get('token_zkteco');
+        }
+
+        $responses = [];
+        try {
+            $responses = Http::pool(function ($pool) use ($requests, $headers) {
+                foreach ($requests as $key => $request) {
+                    Log::info('[ZKTeco] Request', [
+                        'method' => 'GET',
+                        'url' => $this->api_zkteco . $request['url'],
+                        'http_host' => request()->getHost(),
+                    ]);
+
+                    $pool->as((string) $key)
+                        ->withHeaders($headers)
+                        ->timeout(20)
+                        ->get($this->api_zkteco . $request['url'], $request['data']);
+                }
+            });
+        } catch (\Throwable $e) {
+            $responses = [];
+        }
+
+        $results = [];
+        foreach ($requests as $key => $request) {
+            $res = $responses[(string) $key] ?? null;
+
+            if (!($res instanceof \Illuminate\Http\Client\Response)) {
+                $results[$key] = $this->emitter('GET', $request['url'], $request['data'], $withAuth);
+                continue;
+            }
+
+            $data = json_decode($res->body(), true);
+            $this->rejectIfZktecoUnauthorized($res->status(), $data, $withAuth);
+            if ($res->failed()) {
+                $results[$key] = $this->buildRes->RESPONSE_REQ('error', null, $data);
+            } else {
+                $results[$key] = $this->buildRes->RESPONSE_REQ('success', $data, null);
+            }
+        }
+
+        return $results;
+    }
+
+    /**
      * Added default resource settings for network utilities
      *
      * @param string $method

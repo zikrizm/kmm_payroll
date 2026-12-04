@@ -9,11 +9,73 @@ use GuzzleHttp\Client;
 use App\Models\ZktecoSettings;
 use App\Services\Api\NetworkUtils;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Cookie;
+use Illuminate\Support\Facades\Session;
 
 class ApiServices extends NetworkUtils
 {
     protected $csrftoken_zkteco;
+
+    /**
+     * Endpoint GET yang boleh dipakai get_concurrent().
+     */
+    private $concurrentEndpoints = [
+        'employees' => '/personnel/api/employees/',
+        'transaction_reports' => '/att/api/transactionReport/',
+        'transactions' => '/iclock/api/transactions/',
+    ];
+
+    /**
+     * Kunci cache data master BioTime ('departments' / 'positions').
+     */
+    public static function masterCacheKey(string $name): string
+    {
+        return 'bio_master:' . $name . ':' . (Session::get('business_id') ?? 'default');
+    }
+
+    /**
+     * Hapus cache data master BioTime, dipanggil setelah data diubah lewat aplikasi ini.
+     */
+    public static function forgetMasterCache(string $name): void
+    {
+        Cache::forget(self::masterCacheKey($name));
+    }
+
+    /**
+     * Ambil beberapa data sekaligus (paralel). Hasil tiap key sama dengan pemanggilan
+     * get_employees() / get_transaction_reports() / get_transactions() secara terpisah.
+     *
+     * @param array $requests key => ['endpoint' => 'employees'|'transaction_reports'|'transactions', 'data' => array]
+     *
+     * @return array key => hasil get_x()
+     */
+    public function get_concurrent(array $requests)
+    {
+        $calls = [];
+        foreach ($requests as $key => $request) {
+            $calls[$key] = [
+                'url' => $this->concurrentEndpoints[$request['endpoint']],
+                'data' => $request['data'],
+            ];
+        }
+
+        $responses = $this->emitterConcurrentGet($calls);
+
+        $results = [];
+        foreach ($requests as $key => $request) {
+            $res = $responses[$key];
+            $ok = !($res['response'] < 200 || $res['response'] >= 300);
+
+            if ($request['endpoint'] === 'employees') {
+                $results[$key] = $ok ? $res['data'] : null;
+            } else {
+                $results[$key] = ($ok && !empty($res['data'])) ? $res['data'] : ['count' => 0, 'data' => []];
+            }
+        }
+
+        return $results;
+    }
 
     public function get_token_zkteco()
     {
@@ -401,6 +463,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('departments');
             $res['msg'] = ['success' => 'Add department succesfully'];
             return $res;
         }
@@ -418,6 +481,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('departments');
             $res['msg'] = ['success' => 'Update department succesfully'];
             return $res;
         }
@@ -429,6 +493,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('departments');
             $res['msg'] = ['success' => 'Delete department succesfully'];
             return $res;
         }
@@ -549,6 +614,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('positions');
             $res['msg'] = ['success' => 'Add position succesfully'];
             return $res;
         }
@@ -566,6 +632,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('positions');
             $res['msg'] = ['success' => 'Update position succesfully'];
             return $res;
         }
@@ -577,6 +644,7 @@ class ApiServices extends NetworkUtils
         if ($res['response'] < 200 || $res['response'] >= 300) {
             return $res;
         } else {
+            self::forgetMasterCache('positions');
             $res['msg'] = ['success' => 'Delete position succesfully'];
             return $res;
         }

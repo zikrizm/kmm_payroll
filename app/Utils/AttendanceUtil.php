@@ -22,6 +22,7 @@ use App\Models\SalaryArchiveTh;
 use App\Services\Api\ApiServices;
 use Spatie\Permission\Models\Role;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Carbon\CarbonPeriod;
 use Illuminate\Support\Collection;
@@ -53,6 +54,65 @@ class AttendanceUtil extends Util
     public function __construct(ApiServices $service)
     {
         $this->service = $service;
+    }
+
+    /** Lama cache (detik) data master BioTime (bagian dan jabatan). */
+    private const BIO_MASTER_CACHE_TTL = 300;
+
+    /** page_size awal untuk data master (karyawan, bagian, jabatan). */
+    private const BIO_PAGE_SIZE_MASTER = 1000;
+
+    /** page_size awal untuk punch/transaksi. */
+    private const BIO_PAGE_SIZE_TRANSACTION = 5000;
+
+    /**
+     * Ambil semua data satu endpoint BioTime. Panggilan pertama memakai page_size besar.
+     * Hanya kalau 'count' lebih besar dari data yang diterima, diambil ulang dengan
+     * page_size = count (sama seperti pola lama "count dulu, baru page_size").
+     *
+     * @param callable $fetch fn(array $params): array|null
+     * @param int $initialPageSize
+     * @param array $params parameter tambahan selain page_size
+     */
+    private function fetchAllPages(callable $fetch, int $initialPageSize, array $params = [])
+    {
+        $response = $fetch(array_merge(['page_size' => $initialPageSize], $params));
+
+        $count = is_array($response) ? (int) ($response['count'] ?? 0) : 0;
+        $received = is_array($response) ? count($response['data'] ?? []) : 0;
+
+        if ($count > $received) {
+            $response = $fetch(array_merge(['page_size' => $count], $params));
+        }
+
+        return $response;
+    }
+
+    /**
+     * Daftar data master BioTime dengan cache singkat. Hanya hasil API yang di-cache,
+     * penggabungan dengan data database lokal tetap dilakukan di setiap pemanggilan.
+     * Hasil kosong / gagal tidak di-cache.
+     */
+    private function cachedBioMasterList(string $name, callable $fetch): array
+    {
+        $key = ApiServices::masterCacheKey($name);
+
+        $cached = Cache::get($key);
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $response = $this->fetchAllPages($fetch, self::BIO_PAGE_SIZE_MASTER);
+        $data = is_array($response) ? ($response['data'] ?? null) : null;
+        if (!is_array($data)) {
+            return [];
+        }
+
+        if (!empty($data)) {
+            Cache::put($key, $data, self::BIO_MASTER_CACHE_TTL);
+        }
+
+        return $data;
     }
 
     public function formatDuration($minutes) {
@@ -100,16 +160,25 @@ class AttendanceUtil extends Util
         $end_date = max($end_date_work_day, $end_date_overtime)->addDay();
     
         $business_id = Session::get('business_id');
+
+        // Satu query untuk seluruh rentang tanggal, bukan satu query per hari.
+        $range_holidays = Holiday::where('business_id', $business_id)
+            ->whereDate('start_date', '<=', $end_date)
+            ->whereDate('end_date', '>=', $start_date)
+            ->orderBy('id')
+            ->get();
     
         return collect(CarbonPeriod::create($start_date, $end_date))->map(function ($date) use (
             $start_date, $end_date, $start_date_work_day, $end_date_work_day, 
-            $start_date_overtime, $end_date_overtime, $business_id
+            $start_date_overtime, $end_date_overtime, $range_holidays
         ) {
             $dayOfWeek = $date->dayOfWeek;
-            $holidays = Holiday::where('business_id', $business_id)
-                ->whereDate('start_date', '<=', $date)
-                ->whereDate('end_date', '>=', $date)
-                ->first();
+            $date_string = $date->format('Y-m-d');
+            // Aturan sama dengan query lama: start_date <= tanggal <= end_date (hanya bagian tanggal).
+            $holidays = $range_holidays->first(function ($holiday) use ($date_string) {
+                return substr((string) $holiday->start_date, 0, 10) <= $date_string
+                    && substr((string) $holiday->end_date, 0, 10) >= $date_string;
+            });
     
             return collect([
                 'holiday' => [
@@ -135,17 +204,22 @@ class AttendanceUtil extends Util
         Carbon $start_date_overtime,
         Carbon $end_date_overtime,
         array|null $list_emp_code,
-        Collection $list_device = null,
-        Collection|array|null $departments = null
+        Collection|array|null $departments = null,
+        ?Collection $prefetched_bios = null
     ) {
-        $start_date = min($start_date_work_day, $start_date_overtime)->copy()->subDay();
-        $end_date = max($end_date_work_day, $end_date_overtime)->copy()->addDay();
+        [$start_date, $end_date, $start_date_new, $end_date_new] = $this->getAttendanceFetchWindow(
+            $start_date_work_day,
+            $end_date_work_day,
+            $start_date_overtime,
+            $end_date_overtime
+        );
         $departments = $this->normalizeDepartmentsCollection($departments);
 
-        $list_attendance_db = Transaction::whereBetween('punch_time', [$start_date, $end_date])->orderBy('punch_time', 'ASC')->get();
-
-        $start_date_new = $start_date->copy()->startOfDay();
-        $end_date_new = $end_date->copy()->endOfDay();
+        // Punch lokal hanya milik karyawan yang sedang diproses (grouping per emp_code).
+        $list_attendance_db = Transaction::whereBetween('punch_time', [$start_date, $end_date])
+            ->when($list_emp_code !== null, fn ($query) => $query->whereIn('emp_code', $list_emp_code))
+            ->orderBy('punch_time', 'ASC')
+            ->get();
 
         // $list_emp_code_string = "'" . implode("','", $list_emp_code) . "'";
         // $query = "
@@ -173,42 +247,32 @@ class AttendanceUtil extends Util
         // });
 
         if ($departments->isNotEmpty()) {
-            $departmentIds = $this->departmentsApiIds($departments);
-            $page_size = $this->service->get_transaction_reports([
-                'start_date' => $start_date_new->format('Y-m-d'),
-                'end_date' => $end_date_new->format('Y-m-d'),
-                'departments' => $departmentIds,
-            ])['count'];
-            $list_attendance_bios = collect($this->service->get_transaction_reports(array_merge(['page_size' => $page_size], [
-                'start_date' => $start_date_new->format('Y-m-d'),
-                'end_date' => $end_date_new->format('Y-m-d'),
-                'departments' => $departmentIds,
-            ]))['data']);
-
-            $list_attendance_bios = $list_attendance_bios->map(function ($item) {
-                return [
-                    "id" => $item['id'],
-                    "emp_code" => $item['emp_code'],
-                    "first_name" => $item['first_name'],
-                    "last_name" => $item['last_name'],
-                    "dept_code" => $item['dept_code'],
-                    "dept_name" => $item['dept_name'],
-                    "position_code" => $item['position_code'],
-                    "position_name" => $item['position_name'],
-                    "punch_time" => $item['att_date'] . " " . $item['punch_time'] . ":00",
-                    "punch_state" => $item['punch_state'],
-                    "verify_type" => $item['verify_type'],
-                    "work_code" => $item['work_code'],
-                    "area_alias" => null,
-                    "terminal_alias" => null,
-                    "source" => $item['source']
-                ];
-            });
+            if ($prefetched_bios !== null) {
+                // Sudah diambil bersamaan dengan data karyawan (prefetchEmployeesAndTransactions).
+                $list_attendance_bios = $prefetched_bios;
+            } else {
+                $departmentIds = $this->departmentsApiIds($departments);
+                $response = $this->fetchAllPages(
+                    fn (array $params) => $this->service->get_transaction_reports($params),
+                    self::BIO_PAGE_SIZE_TRANSACTION,
+                    [
+                        'start_date' => $start_date_new->format('Y-m-d'),
+                        'end_date' => $end_date_new->format('Y-m-d'),
+                        'departments' => $departmentIds,
+                    ]
+                );
+                $list_attendance_bios = $this->mapTransactionReports(collect($response['data'] ?? []));
+            }
         } else {
-            $page_size = $this->service->get_transactions(["start_time" =>  $start_date_new->format('Y-m-d H:i:s'), "end_time" => $end_date_new->format('Y-m-d H:i:s')])['count'];
-            $list_attendance_bios = collect($this->service->get_transactions(array_merge(['page_size' => $page_size], [
-                "start_time" =>  $start_date_new->format('Y-m-d H:i:s'), "end_time" =>  $end_date_new->format('Y-m-d H:i:s'),
-            ]))['data']);
+            $response = $this->fetchAllPages(
+                fn (array $params) => $this->service->get_transactions($params),
+                self::BIO_PAGE_SIZE_TRANSACTION,
+                [
+                    "start_time" =>  $start_date_new->format('Y-m-d H:i:s'),
+                    "end_time" =>  $end_date_new->format('Y-m-d H:i:s'),
+                ]
+            );
+            $list_attendance_bios = collect($response['data'] ?? []);
 
             $list_attendance_bios = $list_attendance_bios->map(function ($item) {
                 return [
@@ -236,6 +300,104 @@ class AttendanceUtil extends Util
         }
 
         return $list_attendance_bios->sortBy('punch_time');
+    }
+
+    /**
+     * Rentang tanggal pengambilan punch: [start_date, end_date, start_date_new, end_date_new].
+     * start/end_date dipakai untuk query lokal, *_new (awal/akhir hari) untuk API BioTime.
+     */
+    private function getAttendanceFetchWindow(
+        Carbon $start_date_work_day,
+        Carbon $end_date_work_day,
+        Carbon $start_date_overtime,
+        Carbon $end_date_overtime
+    ): array {
+        $start_date = min($start_date_work_day, $start_date_overtime)->copy()->subDay();
+        $end_date = max($end_date_work_day, $end_date_overtime)->copy()->addDay();
+
+        return [
+            $start_date,
+            $end_date,
+            $start_date->copy()->startOfDay(),
+            $end_date->copy()->endOfDay(),
+        ];
+    }
+
+    /**
+     * Bentuk data punch dari API transactionReport (jalur bagian).
+     */
+    private function mapTransactionReports(Collection $items): Collection
+    {
+        return $items->map(function ($item) {
+            return [
+                "id" => $item['id'],
+                "emp_code" => $item['emp_code'],
+                "first_name" => $item['first_name'],
+                "last_name" => $item['last_name'],
+                "dept_code" => $item['dept_code'],
+                "dept_name" => $item['dept_name'],
+                "position_code" => $item['position_code'],
+                "position_name" => $item['position_name'],
+                "punch_time" => $item['att_date'] . " " . $item['punch_time'] . ":00",
+                "punch_state" => $item['punch_state'],
+                "verify_type" => $item['verify_type'],
+                "work_code" => $item['work_code'],
+                "area_alias" => null,
+                "terminal_alias" => null,
+                "source" => $item['source']
+            ];
+        });
+    }
+
+    /**
+     * Ambil data karyawan dan punch (jalur bagian) bersamaan, karena keduanya hanya
+     * bergantung pada daftar bagian. Kalau 'count' melebihi data yang diterima, bagian itu
+     * diambil ulang dengan page_size = count.
+     *
+     * @return array{employees: Collection, transactions: Collection}
+     */
+    private function prefetchEmployeesAndTransactions(
+        Collection $departments,
+        Carbon $start_date_new,
+        Carbon $end_date_new
+    ): array {
+        $departmentIds = $this->departmentsApiIds($departments);
+        $transactionParams = [
+            'start_date' => $start_date_new->format('Y-m-d'),
+            'end_date' => $end_date_new->format('Y-m-d'),
+            'departments' => $departmentIds,
+        ];
+
+        $responses = $this->service->get_concurrent([
+            'employees' => [
+                'endpoint' => 'employees',
+                'data' => ['page_size' => self::BIO_PAGE_SIZE_MASTER, 'departments' => $departmentIds],
+            ],
+            'transactions' => [
+                'endpoint' => 'transaction_reports',
+                'data' => array_merge(['page_size' => self::BIO_PAGE_SIZE_TRANSACTION], $transactionParams),
+            ],
+        ]);
+
+        $employees = $responses['employees'];
+        if (is_array($employees) && (int) ($employees['count'] ?? 0) > count($employees['data'] ?? [])) {
+            $employees = $this->service->get_employees([
+                'page_size' => $employees['count'],
+                'departments' => $departmentIds,
+            ]);
+        }
+
+        $transactions = $responses['transactions'];
+        if (is_array($transactions) && (int) ($transactions['count'] ?? 0) > count($transactions['data'] ?? [])) {
+            $transactions = $this->service->get_transaction_reports(
+                array_merge(['page_size' => $transactions['count']], $transactionParams)
+            );
+        }
+
+        return [
+            'employees' => collect($employees['data'] ?? []),
+            'transactions' => $this->mapTransactionReports(collect($transactions['data'] ?? [])),
+        ];
     }
 
     public function groupingAttendance($attendances){
@@ -277,6 +439,8 @@ class AttendanceUtil extends Util
                     'duration_count_one_shift', 'duration_ot_limit', 'duration_ot_limit_plus',
                     'duration_rice_shift'
                 ),
+            // Dipakai getTimetableDurationBreakTime() / resolveTimetableGroupLevel(), diambil sekali di sini.
+            'shiftdays.shiftday_has_timetables.timetable.timetable_has_break_time.break_time',
         ])->get();
 
         $shifts->each(function ($shift) {
@@ -301,7 +465,9 @@ class AttendanceUtil extends Util
 
         $business_id = Session::get('business_id');
         $operationals = Operational::where('business_id', $business_id)
-            ->whereBetween('date', [$start_date, $end_date]);
+            ->whereBetween('date', [$start_date, $end_date])
+            // Timetable dimuat penuh (sama seperti lazy load), plus jam istirahatnya.
+            ->with('operational_has_timetables.timetable.timetable_has_break_time.break_time');
 
         if ($departments->isNotEmpty()) {
             $operationals = $operationals->whereIn('dept_id', $departments->pluck('id'));
@@ -311,8 +477,10 @@ class AttendanceUtil extends Util
     }
 
     public function getPosition() {
-        $page_size = $this->service->get_positions([])["count"];
-        $list_position_bios = collect($this->service->get_positions(["page_size" => $page_size])['data']);
+        $list_position_bios = collect($this->cachedBioMasterList(
+            'positions',
+            fn (array $params) => $this->service->get_positions($params)
+        ));
 
         $list_position_db = Position::select('id as position_id', 'position_id as id', 'position_name', 'must_attend', 'permanently', 'extra_pay', 'enable_extra_break_time', 'extra_break_time')->get();
 
@@ -347,8 +515,10 @@ class AttendanceUtil extends Util
     }
 
     public function getDepartment() {
-        $page_size = $this->service->get_departments([])["count"];
-        $list_department_bios = collect($this->service->get_departments(["page_size" => $page_size])['data']);
+        $list_department_bios = collect($this->cachedBioMasterList(
+            'departments',
+            fn (array $params) => $this->service->get_departments($params)
+        ));
 
         $list_department_db = Department::select('id as dept_id', 'dept_id as id', 'sitting_money', 'still_paid', 'status')->get();
 
@@ -381,7 +551,7 @@ class AttendanceUtil extends Util
         return collect($departments)->filter()->values();
     }
 
-    private function resolveDepartmentsFromCodes(string|array|null $departmentCodes): Collection
+    private function resolveDepartmentsFromCodes(string|array|null $departmentCodes, ?Collection $list_department = null): Collection
     {
         if (empty($departmentCodes)) {
             return collect();
@@ -394,7 +564,7 @@ class AttendanceUtil extends Util
             return collect();
         }
 
-        $departments = $this->getDepartment();
+        $departments = $list_department ?? $this->getDepartment();
 
         return collect($codes)
             ->map(function ($code) use ($departments) {
@@ -420,7 +590,8 @@ class AttendanceUtil extends Util
     public function getEmployee(
         Collection|array|null $departments = null,
         Collection $list_department = null,
-        Collection $list_position = null
+        Collection $list_position = null,
+        ?Collection $prefetched_bios = null
     ) {
         $list_department = $list_department ?? collect();
         $list_position = $list_position ?? collect();
@@ -428,16 +599,23 @@ class AttendanceUtil extends Util
 
         $list_employee_bios = collect();
 
-        if ($departments->isNotEmpty()) {
+        if ($prefetched_bios !== null) {
+            // Sudah diambil bersamaan dengan punch (prefetchEmployeesAndTransactions).
+            $list_employee_bios = $prefetched_bios;
+        } elseif ($departments->isNotEmpty()) {
             $departmentIds = $this->departmentsApiIds($departments);
-            $page_size = $this->service->get_employees(['departments' => $departmentIds])['count'];
-            $list_employee_bios = collect($this->service->get_employees([
-                'page_size' => $page_size,
-                'departments' => $departmentIds,
-            ])['data']);
+            $response = $this->fetchAllPages(
+                fn (array $params) => $this->service->get_employees($params),
+                self::BIO_PAGE_SIZE_MASTER,
+                ['departments' => $departmentIds]
+            );
+            $list_employee_bios = collect($response['data'] ?? []);
         } else {
-            $page_size = $this->service->get_employees([])["count"];
-            $list_employee_bios = collect($this->service->get_employees(["page_size" => $page_size])['data']);
+            $response = $this->fetchAllPages(
+                fn (array $params) => $this->service->get_employees($params),
+                self::BIO_PAGE_SIZE_MASTER
+            );
+            $list_employee_bios = collect($response['data'] ?? []);
         }
 
         $list_employee_bios_ids = $list_employee_bios->pluck('id')->unique()->values()->toArray();
@@ -1331,12 +1509,48 @@ class AttendanceUtil extends Util
         })->values();
     }
 
+    /**
+     * Operational satu bagian untuk rentang $range_dates, di-key per tanggal.
+     * Hasilnya sama untuk semua karyawan di bagian itu, jadi bisa diambil sekali lalu
+     * diteruskan ke attendanceTimetableGrouping() lewat $operationals_by_date.
+     */
+    public function getOperationalsForGrouping(Shift $department_shift, Collection $range_dates): Collection
+    {
+        $start_date_range = Carbon::parse($range_dates->first()['date']);
+        $end_date_range = Carbon::parse($range_dates->last()['date']);
+        $business_id = Session::get('business_id');
+
+        return Operational::where('business_id', $business_id)
+            ->whereBetween('date', [$start_date_range->format('Y-m-d'), $end_date_range->format('Y-m-d')])
+            ->where('dept_id', $department_shift->dept_id)
+            ->with([
+                'operational_has_timetables.timetable' => fn($q) => $q->select(
+                    'id', 'name', 
+                    'check_in', 'check_out', 
+                    'check_in_min', 'check_in_plus', 
+                    'check_out_min', 'check_out_plus', 
+                    'check_in_plusmn', 'check_out_plusmn', 
+                    'warning_check_in_min', 'warning_check_in_plus', 
+                    'warning_check_out_min', 'warning_check_out_plus',  
+                    'cross_day', 'work_time', 'is_without_break', 
+                    'ot_roundone_hr', 'ot_roundhalf_hr', 'ot_period', 
+                    'ot_pay', 'enable_extra_pay', 'extra_pay', 
+                    'duration_count_one_shift', 'duration_ot_limit', 'duration_ot_limit_plus',
+                    'duration_rice_shift'
+                ),
+                'operational_has_timetables.timetable.timetable_has_break_time.break_time',
+            ])
+            ->get()
+            ->keyBy('date');
+    }
+
     public function attendanceTimetableGrouping(
         ?Shift $department_shift = null,
         Collection $attendance_employee,
         Collection $range_dates,
         $emp_code,
         ?array $employee = null,
+        ?Collection $operationals_by_date = null,
     ) {
         if(empty($department_shift)) return $attendance_employee;
 
@@ -1346,29 +1560,7 @@ class AttendanceUtil extends Util
             'date_range' => $range_dates->pluck('date')->values()->all(),
         ]);
 
-        $start_date_range = Carbon::parse($range_dates->first()['date']);
-        $end_date_range = Carbon::parse($range_dates->last()['date']);
-        $business_id = Session::get('business_id');
-
-        $operationals = Operational::where('business_id', $business_id)
-            ->whereBetween('date', [$start_date_range->format('Y-m-d'), $end_date_range->format('Y-m-d')])
-            ->where('dept_id', $department_shift->dept_id)
-            ->with(['operational_has_timetables.timetable' => fn($q) => $q->select(
-                'id', 'name', 
-                'check_in', 'check_out', 
-                'check_in_min', 'check_in_plus', 
-                'check_out_min', 'check_out_plus', 
-                'check_in_plusmn', 'check_out_plusmn', 
-                'warning_check_in_min', 'warning_check_in_plus', 
-                'warning_check_out_min', 'warning_check_out_plus',  
-                'cross_day', 'work_time', 'is_without_break', 
-                'ot_roundone_hr', 'ot_roundhalf_hr', 'ot_period', 
-                'ot_pay', 'enable_extra_pay', 'extra_pay', 
-                'duration_count_one_shift', 'duration_ot_limit', 'duration_ot_limit_plus',
-                'duration_rice_shift'
-            )])
-            ->get()
-            ->keyBy('date');
+        $operationals = $operationals_by_date ?? $this->getOperationalsForGrouping($department_shift, $range_dates);
 
         $masaJedaAbsensi = 6;
 
@@ -2219,12 +2411,59 @@ class AttendanceUtil extends Util
         return $result;
     }
 
+    /**
+     * Ambil data kasbon semua karyawan satu bagian sekaligus, supaya calculatedLoan()
+     * tidak menjalankan query per karyawan. Query dan filternya sama dengan calculatedLoan().
+     *
+     * @param Collection $employees karyawan satu bagian (setiap item punya 'id')
+     * @return array{kasbons: Collection, last_payments: Collection}
+     */
+    public function prefetchLoanData($start_date, $end_date, array $department, Collection $employees): array
+    {
+        $business_id = Session::get('business_id');
+        $emp_ids = $employees->pluck('id')->filter(fn ($id) => $id !== null)->unique()->values()->all();
+
+        $kasbons = collect();
+        $last_payments = collect();
+
+        if (!empty($emp_ids)) {
+            $kasbons = EmployeeDebt::with(['employee_debt_pays' => function ($query) {
+                    $query->select('id', 'employee_debt_id', 'debt_payment_date', 'payment');
+                }])
+                ->where('business_id', $business_id)
+                ->where('paid', 0)
+                ->whereIn('emp_id', $emp_ids)
+                ->get()
+                ->groupBy('emp_id');
+        }
+
+        // Pembayaran periode terakhir hanya dibutuhkan kalau ada karyawan yang punya kasbon.
+        if ($kasbons->isNotEmpty()) {
+            $latest_td_id = SalaryArchiveTh::whereDate('start_date', '>=', $start_date)
+                ->whereDate('end_date', '<=', $end_date)
+                ->where('dept_id', $department['id'])
+                ->join('salary_archive_tds as td', 'td.salary_archive_th_id', '=', 'salary_archive_ths.id')
+                ->orderByDesc('td.created_at')
+                ->value('td.id');
+
+            $last_payments = SalaryArchiveTdEmp::whereIn('emp_id', $kasbons->keys()->all())
+                ->where('salary_archive_td_id', $latest_td_id)
+                ->orderBy('id')
+                ->get()
+                ->groupBy('emp_id')
+                ->map(fn ($rows) => $rows->first());
+        }
+
+        return ['kasbons' => $kasbons, 'last_payments' => $last_payments];
+    }
+
     public function calculatedLoan(
         $start_date,
         $end_date,
         array|null $department = null, 
         array|null $employee = null,
         $final_total,
+        ?array $loan_prefetch = null,
     ) {
         $result = collect([
             'employee_debt_id' => null,
@@ -2239,28 +2478,36 @@ class AttendanceUtil extends Util
         $business_id = Session::get('business_id');
 
         // Ambil semua kasbon aktif karyawan
-        $kasbons = EmployeeDebt::with(['employee_debt_pays' => function ($query) {
-                $query->select('id', 'employee_debt_id', 'debt_payment_date', 'payment');
-            }])
-            ->where('business_id', $business_id)
-            ->where('paid', 0)
-            ->where('emp_id', $employee['id'])
-            ->get();
+        if ($loan_prefetch !== null) {
+            $kasbons = $loan_prefetch['kasbons']->get($employee['id'], collect());
+        } else {
+            $kasbons = EmployeeDebt::with(['employee_debt_pays' => function ($query) {
+                    $query->select('id', 'employee_debt_id', 'debt_payment_date', 'payment');
+                }])
+                ->where('business_id', $business_id)
+                ->where('paid', 0)
+                ->where('emp_id', $employee['id'])
+                ->get();
+        }
 
         $firstKasbon = $kasbons->first();
         if (!$firstKasbon) return $result;
         $result['employee_debt_id'] = $firstKasbon->id;
 
-        $latest_td_id = SalaryArchiveTh::whereDate('start_date', '>=', $start_date)
-            ->whereDate('end_date', '<=', $end_date)
-            ->where('dept_id', $department['id'])
-            ->join('salary_archive_tds as td', 'td.salary_archive_th_id', '=', 'salary_archive_ths.id')
-            ->orderByDesc('td.created_at')
-            ->value('td.id');
+        if ($loan_prefetch !== null) {
+            $last_kasbon_payment = $loan_prefetch['last_payments']->get($employee['id']);
+        } else {
+            $latest_td_id = SalaryArchiveTh::whereDate('start_date', '>=', $start_date)
+                ->whereDate('end_date', '<=', $end_date)
+                ->where('dept_id', $department['id'])
+                ->join('salary_archive_tds as td', 'td.salary_archive_th_id', '=', 'salary_archive_ths.id')
+                ->orderByDesc('td.created_at')
+                ->value('td.id');
 
-        $last_kasbon_payment = SalaryArchiveTdEmp::where('emp_id', $employee['id'])
-            ->where('salary_archive_td_id', $latest_td_id)
-            ->first();
+            $last_kasbon_payment = SalaryArchiveTdEmp::where('emp_id', $employee['id'])
+                ->where('salary_archive_td_id', $latest_td_id)
+                ->first();
+        }
 
         // Total hutang dan cicilan
         $totalKasbon = $kasbons->sum('debt');
@@ -2299,19 +2546,60 @@ class AttendanceUtil extends Util
 
     }
 
+    /**
+     * Jabatan permanen (yang punya bonus jabatan) untuk banyak karyawan sekaligus.
+     * Kondisinya sama dengan query di calculatedJobBonus(), hanya diambil satu kali.
+     *
+     * @param Collection $employees setiap item punya 'id' (id BioTime = kolom emp_id)
+     * @return array<string, Collection> emp_id => Collection<Position>
+     */
+    public function prefetchJobBonusPositions(Collection $employees): array
+    {
+        $emp_ids = $employees->pluck('id')->filter(fn ($id) => $id !== null)->unique()->values()->all();
+        if (empty($emp_ids)) {
+            return [];
+        }
+
+        $positions = Position::where('permanently', '!=', 0)
+            ->whereHas('employee_has_position.employee', function ($e) use ($emp_ids) {
+                $e->whereIn('emp_id', $emp_ids);
+            })
+            ->with(['employee_has_position' => function ($query) use ($emp_ids) {
+                $query->whereHas('employee', function ($e) use ($emp_ids) {
+                    $e->whereIn('emp_id', $emp_ids);
+                })->with('employee:id,emp_id');
+            }])
+            ->get();
+
+        $by_employee = [];
+        foreach ($positions as $position) {
+            foreach ($position->employee_has_position as $employee_position) {
+                $emp_id = $employee_position->employee->emp_id ?? null;
+                if ($emp_id === null) {
+                    continue;
+                }
+                // Dikunci per id jabatan supaya satu jabatan tidak terhitung dobel.
+                $by_employee[(string) $emp_id][$position->id] = $position;
+            }
+        }
+
+        return array_map(fn ($items) => collect(array_values($items)), $by_employee);
+    }
+
     public function calculatedJobBonus(
         array $employee, 
         Carbon $start_date_work_day,
         Carbon $end_date_work_day,
         Carbon $start_date_overtime,
-        Carbon $end_date_overtime
+        Carbon $end_date_overtime,
+        ?Collection $prefetched_positions = null
     ) {
         $result = collect(['total_job_bonus' => 0]);
 
         $start_date = min($start_date_work_day, $start_date_overtime)->subDay();
         $end_date = max($end_date_work_day, $end_date_overtime)->addDay();
 
-        $position = Position::where('permanently', '!=', 0)->whereHas('employee_has_position.employee', function ($e) use ($employee) {
+        $position = $prefetched_positions ?? Position::where('permanently', '!=', 0)->whereHas('employee_has_position.employee', function ($e) use ($employee) {
             $e->where('emp_id', $employee['id']);
         })->get();
 
@@ -2933,18 +3221,30 @@ class AttendanceUtil extends Util
 
             $list_department = $this->getDepartment();
             $list_position = $this->getPosition();
-            $list_device = $this->getDevice();
 
-            $departments_bios = $this->resolveDepartmentsFromCodes($department_codes);
+            $departments_bios = $this->resolveDepartmentsFromCodes($department_codes, $list_department);
 
-            $list_employee = $this->getEmployee($departments_bios, $list_department, $list_position);
+            // Data karyawan dan punch (jalur bagian) hanya bergantung pada daftar bagian,
+            // jadi diambil bersamaan.
+            $prefetched = null;
+            if ($departments_bios->isNotEmpty()) {
+                [, , $start_date_new, $end_date_new] = $this->getAttendanceFetchWindow(
+                    $start_date_work_day->copy(),
+                    $end_date_work_day->copy(),
+                    $start_date_overtime->copy(),
+                    $end_date_overtime->copy()
+                );
+                $prefetched = $this->prefetchEmployeesAndTransactions($departments_bios, $start_date_new, $end_date_new);
+            }
+
+            $list_employee = $this->getEmployee($departments_bios, $list_department, $list_position, $prefetched['employees'] ?? null);
             $employee_dept_group = $list_employee->groupBy([fn ($item) => $item['department']['id']]);
             $list_emp_code = $employee_dept_group
                 ->flatMap(fn($employees) => collect($employees)->pluck('emp_code'))
                 ->all();
 
             $range_dates = $this->getRangeDate($start_date_work_day->copy(), $end_date_work_day->copy(), $start_date_overtime->copy(), $end_date_overtime->copy());
-            $attendances = $this->getMergeAttendance($start_date_work_day->copy(), $end_date_work_day->copy(), $start_date_overtime->copy(), $end_date_overtime->copy(), $list_emp_code, $list_device, $departments_bios);
+            $attendances = $this->getMergeAttendance($start_date_work_day->copy(), $end_date_work_day->copy(), $start_date_overtime->copy(), $end_date_overtime->copy(), $list_emp_code, $departments_bios, $prefetched['transactions'] ?? null);
             $attendance_grouping = $this->groupingAttendance($attendances);
 
             $shifts = $this->getShift($departments_bios);
@@ -2967,6 +3267,9 @@ class AttendanceUtil extends Util
 
             if ($employee_dept_group->isEmpty()) return $result;
 
+            // Bonus jabatan semua karyawan diambil sekali, bukan satu query per karyawan.
+            $job_bonus_positions = $this->prefetchJobBonusPositions($list_employee);
+
             foreach ($employee_dept_group as $key_dept_id => $employees) {
                 $department = $list_department->where('id', $key_dept_id)->first();
                 if (empty($department)) {
@@ -2974,6 +3277,12 @@ class AttendanceUtil extends Util
                 }
                 $department_shift = $shifts->where('dept_id', $key_dept_id)->first();
                 $department_operational = $operationals->where('dept_id', $key_dept_id);
+
+                // Operational untuk grouping dan data kasbon sama untuk semua karyawan di bagian ini.
+                $grouping_operationals = !empty($department_shift)
+                    ? $this->getOperationalsForGrouping($department_shift, $range_dates)
+                    : null;
+                $loan_prefetch = $this->prefetchLoanData($start_date_work_day, $end_date_work_day, $department, collect($employees));
 
                 $attendance_reports = collect([
                     'department' => $department,
@@ -3057,7 +3366,7 @@ class AttendanceUtil extends Util
                     //     ]);
                     // }
 
-                    $attendance_employee_timetables = $this->attendanceTimetableGrouping($department_shift, $attendance_employees, $range_dates, $employee['emp_code'], $employee);
+                    $attendance_employee_timetables = $this->attendanceTimetableGrouping($department_shift, $attendance_employees, $range_dates, $employee['emp_code'], $employee, $grouping_operationals);
 
                     // if (in_array($employee['emp_code'] ?? null, ['192341'], true)) {
                     //     Log::info("[ATTENDANCE_GROUPING][{$employee['emp_code']}] attendance_employee_timetables", [
@@ -3076,7 +3385,7 @@ class AttendanceUtil extends Util
                     //     ]);
                     // }
 
-                    $calculated_job_bonus = $this->calculatedJobBonus($employee, $start_date_work_day->copy(), $end_date_work_day->copy(), $start_date_overtime->copy(), $end_date_overtime->copy());
+                    $calculated_job_bonus = $this->calculatedJobBonus($employee, $start_date_work_day->copy(), $end_date_work_day->copy(), $start_date_overtime->copy(), $end_date_overtime->copy(), $job_bonus_positions[(string) $employee['id']] ?? collect());
                     $attendance_report_employee_data['total_job_bonus'] += $calculated_job_bonus['total_job_bonus'];
 
                     $range_date_count = count($range_dates);
@@ -3285,7 +3594,7 @@ class AttendanceUtil extends Util
                     $attendance_report_employee_data['final_total_for_payroll'] = $attendance_report_employee_data['final_total'] ;
 
                     // kasbon
-                    $calculated_loan = $this->calculatedLoan($start_date_work_day, $end_date_work_day, $department, $employee, $attendance_report_employee_data['final_total']);
+                    $calculated_loan = $this->calculatedLoan($start_date_work_day, $end_date_work_day, $department, $employee, $attendance_report_employee_data['final_total'], $loan_prefetch);
                     $attendance_report_employee_data['employee_debt_id'] = $calculated_loan['employee_debt_id'];
 
                     $attendance_report_employee_data['total_loan_paid'] += $calculated_loan['total_loan_paid'];
